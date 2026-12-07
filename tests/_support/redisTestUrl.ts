@@ -12,6 +12,10 @@
  * instead would be the other way to get this wrong: a suite that quietly tests
  * nothing is how a broken test sits unnoticed, which is exactly how the
  * `subscribe` parity assertion in this package survived.
+ *
+ * Outside CI, with no URL, vitest.config.ts leaves the integration suites out
+ * of the run and says so, so this error is what CI, or a run that names an
+ * integration file, gets.
  */
 export function redisTestUrl(): string {
 	const url = process.env.REDIS_TEST_URL;
