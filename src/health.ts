@@ -37,8 +37,11 @@ export interface CheckedConnection {
 	isReady(): boolean;
 	isClosed(): boolean;
 	readonly ioConnection: {
+		/** ioredis' own flag: `true` on a `Cluster`, `false` on a `Redis`. */
+		readonly isCluster: boolean;
 		ping(): Promise<string>;
 		info(section: string): Promise<string>;
+		cluster(subcommand: "INFO"): Promise<string>;
 		connect(): Promise<void>;
 	};
 }
@@ -72,7 +75,15 @@ abstract class Check {
 	abstract run(): Promise<HealthResult>;
 }
 
-/** PING the server and report whether it answered. */
+/**
+ * PING the server and report whether it answered.
+ *
+ * NAMED DEVIATION — on a cluster connection the check also reads `CLUSTER
+ * INFO` and fails unless the cluster serves every slot. Upstream's
+ * `RedisCheck` only PINGs, and PING is keyless: a node of a cluster in
+ * `cluster_state:fail` still answers PONG while every GET and SET is refused
+ * with CLUSTERDOWN. A health endpoint must not report that outage as healthy.
+ */
 export class QuasarCheck extends Check {
 	name: string;
 	readonly #connection: CheckedConnection;
@@ -87,20 +98,26 @@ export class QuasarCheck extends Check {
 		try {
 			const unreachable = await settle(this.#connection);
 			if (unreachable !== undefined) return unreachable;
-			const reply = await this.#connection.ioConnection.ping();
+			const io = this.#connection.ioConnection;
+			const reply = await io.ping();
 			// Upstream takes any reply as success; a server answering LOADING
 			// is not ready to serve.
-			return reply === "PONG"
-				? result(
-						"ok",
-						"Successfully connected to the redis server",
-						this.#connection,
-					)
-				: result(
-						"error",
-						`The redis server replied ${JSON.stringify(reply)} to PING`,
-						this.#connection,
-					);
+			if (reply !== "PONG") {
+				return result(
+					"error",
+					`The redis server replied ${JSON.stringify(reply)} to PING`,
+					this.#connection,
+				);
+			}
+			if (io.isCluster) {
+				const down = clusterDown(await io.cluster("INFO"), this.#connection);
+				if (down !== undefined) return down;
+			}
+			return result(
+				"ok",
+				"Successfully connected to the redis server",
+				this.#connection,
+			);
 		} catch (error) {
 			return failed(error, this.#connection);
 		}
@@ -334,16 +351,48 @@ function describeError(error: unknown): { name: string; code?: string } {
 }
 
 /**
- * `used_memory:1234` out of an INFO payload.
+ * The value of `field:value` in an INFO-shaped payload (INFO, CLUSTER INFO).
  *
  * Anchored on the colon, unlike Adonis, which matches the line PREFIX and so
  * would read `used_memory_rss` had Redis ever ordered the section differently.
  */
-function readUsedMemory(info: string): number | null {
+function infoField(info: string, field: string): string | undefined {
 	const line = info
 		.split(/\r?\n/)
-		.find((entry) => entry.startsWith("used_memory:"));
-	if (line === undefined) return null;
-	const value = Number(line.slice("used_memory:".length).trim());
+		.find((entry) => entry.startsWith(`${field}:`));
+	return line?.slice(field.length + 1).trim();
+}
+
+/** `used_memory:1234` out of an INFO payload. */
+function readUsedMemory(info: string): number | null {
+	const raw = infoField(info, "used_memory");
+	if (raw === undefined) return null;
+	const value = Number(raw);
 	return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * An error result when `CLUSTER INFO` says some slots cannot be served,
+ * `undefined` when the cluster serves them all. `cluster_state` alone is not
+ * enough: with `cluster-require-full-coverage no` the state stays `ok` while
+ * the slots of a lost master fail.
+ */
+function clusterDown(
+	info: string,
+	connection: CheckedConnection,
+): HealthResult | undefined {
+	const state = infoField(info, "cluster_state");
+	const slotsFail = Number(infoField(info, "cluster_slots_fail"));
+	if (state === "ok" && slotsFail === 0) return undefined;
+	return result(
+		"error",
+		"The redis cluster cannot serve every key",
+		connection,
+		{
+			cluster: {
+				state: state ?? null,
+				slotsFail: Number.isFinite(slotsFail) ? slotsFail : null,
+			},
+		},
+	);
 }

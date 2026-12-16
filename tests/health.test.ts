@@ -24,6 +24,7 @@ function connectionWith(
 		ping?: () => Promise<string>;
 		info?: (section: string) => Promise<string>;
 		connect?: () => Promise<void>;
+		clusterInfo?: () => Promise<string>;
 	},
 	state?: { status?: string; lastError?: unknown; name?: string },
 ): CheckedConnection {
@@ -36,12 +37,72 @@ function connectionWith(
 		isReady: () => status === "ready" || status === "connect",
 		isClosed: () => status === "end" || status === "close",
 		ioConnection: {
+			isCluster: io.clusterInfo !== undefined,
 			ping: io.ping ?? unexpected,
 			info: io.info ?? unexpected,
+			cluster: io.clusterInfo ?? unexpected,
 			connect: io.connect ?? unexpected,
 		},
 	};
 }
+
+/** `CLUSTER INFO` as a Valkey node answers it, trimmed to what a check reads. */
+function clusterInfo(state: string, slotsFail: number): string {
+	return [
+		`cluster_state:${state}`,
+		`cluster_slots_assigned:16384`,
+		`cluster_slots_ok:${16384 - slotsFail}`,
+		`cluster_slots_pfail:0`,
+		`cluster_slots_fail:${slotsFail}`,
+		"cluster_known_nodes:6",
+	].join("\r\n");
+}
+
+describe("QuasarCheck on a cluster connection", () => {
+	it("reports ok when the cluster serves every slot", async () => {
+		const result = await new QuasarCheck(
+			connectionWith({
+				ping: async () => "PONG",
+				clusterInfo: async () => clusterInfo("ok", 0),
+			}),
+		).run();
+		expect(result.status).toBe("ok");
+	});
+
+	// Measured on a Valkey 8.1 cluster with one master and its replica shut
+	// down: PING through the cluster still answered PONG, every GET answered
+	// CLUSTERDOWN.
+	it("fails when the cluster is down although a node still answers PONG", async () => {
+		const result = await new QuasarCheck(
+			connectionWith({
+				ping: async () => "PONG",
+				clusterInfo: async () => clusterInfo("fail", 5461),
+			}),
+		).run();
+		expect(result.status).toBe("error");
+		expect(result.message).toBe("The redis cluster cannot serve every key");
+		expect(result.meta?.cluster).toEqual({ state: "fail", slotsFail: 5461 });
+	});
+
+	it("fails when slots fail under cluster-require-full-coverage no", async () => {
+		const result = await new QuasarCheck(
+			connectionWith({
+				ping: async () => "PONG",
+				clusterInfo: async () => clusterInfo("ok", 5461),
+			}),
+		).run();
+		expect(result.status).toBe("error");
+		expect(result.meta?.cluster).toEqual({ state: "ok", slotsFail: 5461 });
+	});
+
+	it("fails when CLUSTER INFO carries no state", async () => {
+		const result = await new QuasarCheck(
+			connectionWith({ ping: async () => "PONG", clusterInfo: async () => "" }),
+		).run();
+		expect(result.status).toBe("error");
+		expect(result.meta?.cluster).toEqual({ state: null, slotsFail: null });
+	});
+});
 
 describe("QuasarCheck", () => {
 	it("reports ok when the server answers PONG", async () => {
