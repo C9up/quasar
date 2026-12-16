@@ -135,6 +135,7 @@ Each check is named after its connection — `Redis health check (main)`, `Redis
 Both return `{ status, message, finishedAt, meta }` rather than throwing — a health endpoint reports, it does not crash. The meta says which connection and in what state (`connection: { name, status }`), and for memory `memoryInBytes: { used, warningThreshold, failureThreshold }`. A failed check reports fixed text and `error: { name, code }` (`WRONGPASS`, `ECONNREFUSED`), never the error object. Neither sends a command to a connection that is not ready: ioredis would queue it rather than fail it, and a readiness probe that hangs is the outage it exists to report. A connection still dialling gets three seconds; one that has already failed gets none.
 
 On a cluster connection, `QuasarCheck` also reads `CLUSTER INFO` and fails unless `cluster_state` is `ok` and no slot fails (`meta.cluster: { state, slotsFail }`): a node of a cluster that lost a slot range still answers PONG while every key command is refused with CLUSTERDOWN.
+`QuasarMemoryUsageCheck` on a cluster reads INFO memory from every master and compares the fullest against the thresholds (`meta.cluster: { masters }`); a master it cannot read fails the check. `compute(callback)` still replaces that measure.
 
 A connection that was quit, or that the manager dropped once its socket ended, is reported as closed and never dialled again: the socket a check reopened would be tracked by nothing, outlive `quitAll()` and keep the process alive.
 

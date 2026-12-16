@@ -44,6 +44,13 @@ export interface CheckedConnection {
 		cluster(subcommand: "INFO"): Promise<string>;
 		connect(): Promise<void>;
 	};
+	/** A cluster's nodes of one role; only called on a cluster connection. */
+	nodes(role: "master"): readonly CheckedNode[];
+}
+
+/** One node of a cluster, as a check reads it. */
+export interface CheckedNode {
+	info(section: string): Promise<string>;
 }
 
 /**
@@ -124,7 +131,16 @@ export class QuasarCheck extends Check {
 	}
 }
 
-/** Compare the server's memory use against a warning and a failure threshold. */
+/**
+ * Compare the server's memory use against a warning and a failure threshold.
+ *
+ * NAMED DEVIATION — on a cluster connection the check reads INFO memory from
+ * every master and compares the largest. Upstream's `RedisMemoryUsageCheck`
+ * sends one INFO through the cluster client, which answers from a node
+ * picked at random: the same data reported ok on most runs and error on the
+ * others. The report says how many masters were measured, not which one is
+ * the fullest: a node's address is not for a report served to anyone.
+ */
 export class QuasarMemoryUsageCheck<
 	Connection extends CheckedConnection = QuasarConnection,
 > extends Check {
@@ -132,9 +148,7 @@ export class QuasarMemoryUsageCheck<
 	readonly #connection: Connection;
 	#warnAt = DEFAULT_WARN_BYTES;
 	#failAt = DEFAULT_FAIL_BYTES;
-	#compute: (connection: Connection) => Promise<number | null> = async (
-		connection,
-	) => readUsedMemory(await connection.ioConnection.info("memory"));
+	#compute: ((connection: Connection) => Promise<number | null>) | undefined;
 
 	constructor(connection: Connection) {
 		super();
@@ -164,7 +178,10 @@ export class QuasarMemoryUsageCheck<
 		try {
 			const unreachable = await settle(this.#connection);
 			if (unreachable !== undefined) return unreachable;
-			const used = await this.#compute(this.#connection);
+			const { used, masters } =
+				this.#compute === undefined
+					? await measureMemory(this.#connection)
+					: { used: await this.#compute(this.#connection), masters: undefined };
 			if (used === null || !Number.isFinite(used)) {
 				return result(
 					"error",
@@ -178,8 +195,12 @@ export class QuasarMemoryUsageCheck<
 					warningThreshold: this.#warnAt,
 					failureThreshold: this.#failAt,
 				},
+				...(masters === undefined ? {} : { cluster: { masters } }),
 			};
-			const usage = formatBytes(used);
+			const usage =
+				masters === undefined
+					? formatBytes(used)
+					: `${formatBytes(used)} on the fullest of ${masters} cluster masters`;
 			if (used > this.#failAt) {
 				return result(
 					"error",
@@ -361,6 +382,29 @@ function infoField(info: string, field: string): string | undefined {
 		.split(/\r?\n/)
 		.find((entry) => entry.startsWith(`${field}:`));
 	return line?.slice(field.length + 1).trim();
+}
+
+/**
+ * The server's memory use: the `used_memory` of a standalone server, the
+ * largest one of a cluster's masters. `null` when one cannot be read, or a
+ * cluster has no master to read.
+ */
+async function measureMemory(
+	connection: CheckedConnection,
+): Promise<{ used: number | null; masters: number | undefined }> {
+	if (!connection.ioConnection.isCluster) {
+		return {
+			used: readUsedMemory(await connection.ioConnection.info("memory")),
+			masters: undefined,
+		};
+	}
+	const masters = connection.nodes("master");
+	const usages = await Promise.all(
+		masters.map(async (node) => readUsedMemory(await node.info("memory"))),
+	);
+	const readable = usages.filter((used): used is number => used !== null);
+	const all = readable.length > 0 && readable.length === usages.length;
+	return { used: all ? Math.max(...readable) : null, masters: masters.length };
 }
 
 /** `used_memory:1234` out of an INFO payload. */

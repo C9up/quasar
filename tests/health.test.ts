@@ -2,6 +2,7 @@ import { type HealthCheckContract, HealthChecks } from "@c9up/ream/health";
 import { describe, expect, it, vi } from "vitest";
 import {
 	type CheckedConnection,
+	type CheckedNode,
 	QuasarCheck,
 	QuasarMemoryUsageCheck,
 } from "../src/health.js";
@@ -25,6 +26,7 @@ function connectionWith(
 		info?: (section: string) => Promise<string>;
 		connect?: () => Promise<void>;
 		clusterInfo?: () => Promise<string>;
+		masters?: readonly CheckedNode[];
 	},
 	state?: { status?: string; lastError?: unknown; name?: string },
 ): CheckedConnection {
@@ -37,14 +39,96 @@ function connectionWith(
 		isReady: () => status === "ready" || status === "connect",
 		isClosed: () => status === "end" || status === "close",
 		ioConnection: {
-			isCluster: io.clusterInfo !== undefined,
+			isCluster: io.clusterInfo !== undefined || io.masters !== undefined,
 			ping: io.ping ?? unexpected,
 			info: io.info ?? unexpected,
 			cluster: io.clusterInfo ?? unexpected,
 			connect: io.connect ?? unexpected,
 		},
+		nodes: () => {
+			if (io.masters === undefined) throw new Error("not a cluster");
+			return io.masters;
+		},
 	};
 }
+
+/** A cluster master whose INFO memory reports this many bytes. */
+function masterUsing(bytes: number): CheckedNode {
+	return { info: async () => `# Memory\r\nused_memory:${bytes}\r\n` };
+}
+
+const MB = 1024 * 1024;
+
+describe("QuasarMemoryUsageCheck on a cluster connection", () => {
+	// Measured on a Valkey 8.1 cluster with ~40 MB under one hash tag: INFO
+	// through the cluster client answered from a random node, so the same data
+	// reported ok on most runs and error on about one in four.
+	it("measures every master and compares the fullest", async () => {
+		const result = await new QuasarMemoryUsageCheck(
+			connectionWith({
+				masters: [
+					masterUsing(3 * MB),
+					masterUsing(64 * MB),
+					masterUsing(3 * MB),
+				],
+			}),
+		)
+			.warnWhenExceeds("20 mb")
+			.failWhenExceeds("30 mb")
+			.run();
+		expect(result.status).toBe("error");
+		expect(result.message).toBe(
+			"Redis memory usage is 64MB on the fullest of 3 cluster masters, which is above the threshold of 30MB",
+		);
+		expect(result.meta?.memoryInBytes).toEqual({
+			used: 64 * MB,
+			warningThreshold: 20 * MB,
+			failureThreshold: 30 * MB,
+		});
+		expect(result.meta?.cluster).toEqual({ masters: 3 });
+	});
+
+	it("does not send INFO through the cluster client", async () => {
+		const info = vi.fn(async () => "used_memory:1\r\n");
+		const result = await new QuasarMemoryUsageCheck(
+			connectionWith({ info, masters: [masterUsing(MB)] }),
+		).run();
+		expect(info).not.toHaveBeenCalled();
+		expect(result.status).toBe("ok");
+	});
+
+	it("fails when one master's memory cannot be read", async () => {
+		const result = await new QuasarMemoryUsageCheck(
+			connectionWith({
+				masters: [masterUsing(MB), { info: async () => "# Memory\r\n" }],
+			}),
+		).run();
+		expect(result.status).toBe("error");
+		expect(result.message).toBe(
+			"Check failed. Unable to get redis memory info",
+		);
+	});
+
+	it("fails when the cluster has no master to measure", async () => {
+		const result = await new QuasarMemoryUsageCheck(
+			connectionWith({ masters: [] }),
+		).run();
+		expect(result.status).toBe("error");
+		expect(result.message).toBe(
+			"Check failed. Unable to get redis memory info",
+		);
+	});
+
+	it("leaves the measure to compute() when one is given", async () => {
+		const result = await new QuasarMemoryUsageCheck(
+			connectionWith({ masters: [masterUsing(500 * MB)] }),
+		)
+			.compute(async () => MB)
+			.run();
+		expect(result.status).toBe("ok");
+		expect(result.meta?.cluster).toBeUndefined();
+	});
+});
 
 /** `CLUSTER INFO` as a Valkey node answers it, trimmed to what a check reads. */
 function clusterInfo(state: string, slotsFail: number): string {

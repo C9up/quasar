@@ -34,6 +34,7 @@ export { defineConfig, isClusterConfig } from "./config.js";
 export * as errors from "./errors.js";
 export type {
 	CheckedConnection,
+	CheckedNode,
 	HealthResult,
 	HealthStatus,
 } from "./health.js";
