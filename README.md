@@ -20,7 +20,7 @@ pnpm add @c9up/quasar
 ```ts
 // config/redis.ts
 import { defineConfig } from '@c9up/quasar'
-import env from '#start/env'
+import env from '#start/env.js'
 
 export default defineConfig({
   connection: 'main',

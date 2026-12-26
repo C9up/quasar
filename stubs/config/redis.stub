@@ -2,7 +2,7 @@
 to: config/redis.ts
 ---
 import { defineConfig } from '@c9up/quasar'
-import env from '#start/env'
+import env from '#start/env.js'
 
 export default defineConfig({
   // The connection `redis.connection()` hands back with no argument.
