@@ -66,8 +66,7 @@ export interface ClusterConnectionConfig {
 }
 
 export type ConnectionConfig =
-	| StandaloneConnectionConfig
-	| ClusterConnectionConfig;
+	StandaloneConnectionConfig | ClusterConnectionConfig;
 
 export interface QuasarConfig<
 	Connections extends Record<string, ConnectionConfig>,
